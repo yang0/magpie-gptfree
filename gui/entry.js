@@ -24,6 +24,13 @@
     if (target.protocol !== "http:" && target.protocol !== "https:")
       throw new Error("本地服务地址无效");
     if (pendingAction) target.hash = "action=" + pendingAction;
+    // The host's authoritative visibility (hello reply + kept live by the
+    // bridge) must survive this same-frame navigation: the service document
+    // loads its own scripts without bridge.js, and a visibility change that
+    // happens while it is replacing this one is lost to it entirely. Hand it
+    // the current value; later raw {event:"visibility"} messages keep it live.
+    if (typeof magpie.visible === "boolean")
+      target.searchParams.set("vis", magpie.visible ? "1" : "0");
     // Same as the community magpie-chat page: WebKit can silently leave
     // the sandboxed frame on this bootstrap screen when localhost isn't
     // ready. Offer an IN-MAGPIE retry, not an external browser page.

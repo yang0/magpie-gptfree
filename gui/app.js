@@ -4,6 +4,104 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const session = document.querySelector('meta[name="gptfree-session"]')?.content || "";
+  const HOST_REQUEST_TIMEOUT_MS = 1500;
+  const HOST_COPY_TEXT_MAX = 64 * 1024;
+  let hostRequestSeq = 0;
+
+  function isAllowedOAuthUrl(raw) {
+    try {
+      const parsed = new URL(String(raw || ""));
+      return parsed.protocol === "https:" && parsed.hostname === "auth.openai.com";
+    } catch {
+      return false;
+    }
+  }
+
+  function hasMagpieHost() {
+    try {
+      return typeof window !== "undefined" && !!window.parent && window.parent !== window;
+    } catch {
+      return false;
+    }
+  }
+
+  // The host answers a method it does not have in the window's language:
+  // "No such call: url.open", "没有这个调用：url.open", … Only that (or a
+  // message that plainly says the method is unknown) means the local
+  // opener is a safe fallback. A bare "unsupported"/"not supported" is
+  // NOT taken as proof the method is missing: a host can reject a request
+  // for another reason with such wording, and falling back then could
+  // open the page twice.
+  function isUnsupportedMethodError(message) {
+    const msg = String(message || "");
+    return /(?:no such call|unknown method|unsupported method|method not supported|not supported method)|没有这个调用|沒有這個呼叫|そのような呼び出しはありません|kein solcher aufruf|없는 호출이에요/i.test(msg);
+  }
+
+  // A request/response pair over the Magpie plugin-page message channel.
+  // The message is posted synchronously so a click handler keeps user
+  // activation; the returned promise resolves once the host answers or the
+  // timeout fires. status: "ok" | "error" (host rejected) | "unsupported"
+  // (no host / old Magpie without the method) | "timeout".
+  let hostBusy = false;
+  function setHostBusy(next) {
+    const value = Boolean(next);
+    if (hostBusy === value) return;
+    hostBusy = value;
+    if (!hasMagpieHost()) return;
+    try {
+      window.parent.postMessage({ magpie: 1, method: "busy", params: { busy: value } }, "*");
+    } catch {}
+  }
+
+  function copyTextViaHost(text) {
+    if (typeof text !== "string" || !text) {
+      return Promise.resolve({ status: "error", error: "没有可复制的内容" });
+    }
+    if (text.length > HOST_COPY_TEXT_MAX) {
+      return Promise.resolve({ status: "error", error: "内容超过 65536 字符，无法复制" });
+    }
+    return requestHost("text.copy", { text });
+  }
+
+  function requestHost(method, params, timeoutMs = HOST_REQUEST_TIMEOUT_MS) {
+    if (!hasMagpieHost()) {
+      return Promise.resolve({ status: "unsupported", error: "no Magpie host frame" });
+    }
+    const id = "gptfree-" + Date.now().toString(36) + "-" + (++hostRequestSeq);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      function cleanup() {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        window.removeEventListener("message", onMessage);
+      }
+      function finish(result) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      }
+      function onMessage(ev) {
+        if (ev.source !== window.parent) return;
+        const data = ev.data;
+        if (!data || data.magpie !== 1 || data.id !== id) return;
+        if (typeof data.error === "string") {
+          const unsupported = isUnsupportedMethodError(data.error);
+          finish({ status: unsupported ? "unsupported" : "error", error: data.error });
+          return;
+        }
+        finish({ status: "ok", result: data.result });
+      }
+      window.addEventListener("message", onMessage);
+      timer = setTimeout(() => finish({ status: "timeout" }), timeoutMs);
+      try {
+        window.parent.postMessage({ magpie: 1, id, method, params }, "*");
+      } catch (err) {
+        finish({ status: "unsupported", error: String(err?.message || err) });
+      }
+    });
+  }
+
   const labels = {
     standard: "邮箱 + 密码 + 2FA",
     mail_link: "附邮箱链接",
@@ -34,6 +132,10 @@
     failed: "授权失败",
   };
   let preview = null, previewSource = "", lastSeq = 0, polling = null, busy = false, poolBusy = false, checkingDraft = false, activeTab = "import";
+  let hostVisible = true;
+  let pageVisible = typeof document !== "undefined" ? !document.hidden : true;
+  let statusInFlight = false;
+  let importRunning = false;
   const jobStates = new Map();
   const rowMessages = new Map();
   // Magpie restarts its plugin host about once an hour (community plugin
@@ -221,51 +323,60 @@
     if (entry.line) jobStates.set(entry.line, entry.state);
   }
   async function status() {
-    let info;
-    try { info = await api("status"); }
-    catch (err) { stopPolling(); notice(err.message, true); return; }
-    if (info.state === "idle") return;
-    const incoming = info.events || [];
-    if (incoming.length && incoming.at(-1).seq < lastSeq) {
-      $("events").replaceChildren();
-      lastSeq = 0;
-    }
-    for (const entry of incoming.filter((event) => event.seq > lastSeq)) addEvent(entry);
-    if (incoming.length) lastSeq = incoming.at(-1).seq;
-    if (preview?.rows) renderPreview(preview.rows);
-    hidden("progressBox", false);
-    if (info.state === "running") {
-      setBusy(true);
-      if (!polling) polling = setInterval(status, 850);
-    }
-    $("doneCount").textContent = String(info.done || 0);
-    $("addedCount").textContent = String(info.result?.added ?? info.added ?? 0);
-    $("reusedCount").textContent = String(info.result?.reused ?? info.reused ?? 0);
-    $("failedCount").textContent = String(info.result?.failed ?? info.failed ?? 0);
-    const percent = Math.round((info.done || 0) / Math.max(1, info.total) * 100);
-    $("progressFill").style.width = percent + "%";
-    $("progressTrack").setAttribute("aria-valuenow", String(percent));
-    $("progressCaption").textContent = (info.done || 0) + " / " + info.total + " · " +
-      ({ running: "正在导入", completed: "已完成", canceled: "已取消", error: "导入异常" }[info.state] || "");
-    if (info.state !== "running") {
-      stopPolling();
-      setBusy(false);
-      hidden("cancelButton", true);
-      hidden("againButton", false);
-      await loadPool();
-      if (activeTab === "stats") await loadStats();
-      if (info.state === "completed") {
-        const added = info.result?.added ?? info.added ?? 0;
-        const failed = info.result?.failed ?? info.failed ?? 0;
-        const skipped = info.result?.invalid ?? 0;
-        const providerCount = info.providerCount ?? added;
-        if (info.providerConnected === true)
-          notice(`导入完成：本次新增/更新 ${added} 个账号（失败 ${failed}${skipped ? `，已跳过错误行 ${skipped}` : ""}），当前已有 ${providerCount} 个账号独立入驻 Magpie Providers`);
-        else if (info.providerConnected === false)
-          notice(info.message || "账号已入池，但连接 Magpie 号池失败；请检查插件状态", true);
-        else
-          notice("批量处理完成，可在「我的账号池」与「额度统计」查看账号与详细状态；没有可用账号时不会连接供应商");
-      } else notice(info.message || "批量导入已停止，未完成的账号可稍后重试", true);
+    if (statusInFlight) return;
+    statusInFlight = true;
+    try {
+      let info;
+      try { info = await api("status"); }
+      catch (err) { stopPolling(); importRunning = false; setHostBusy(false); notice(err.message, true); return; }
+      if (info.state === "idle") { importRunning = false; setHostBusy(false); return; }
+      const incoming = info.events || [];
+      if (incoming.length && incoming.at(-1).seq < lastSeq) {
+        $("events").replaceChildren();
+        lastSeq = 0;
+      }
+      for (const entry of incoming.filter((event) => event.seq > lastSeq)) addEvent(entry);
+      if (incoming.length) lastSeq = incoming.at(-1).seq;
+      if (preview?.rows) renderPreview(preview.rows);
+      hidden("progressBox", false);
+      importRunning = info.state === "running";
+      if (importRunning) {
+        setBusy(true);
+        setHostBusy(true);
+        if (pageVisible && !polling) polling = setInterval(status, 850);
+      }
+      $("doneCount").textContent = String(info.done || 0);
+      $("addedCount").textContent = String(info.result?.added ?? info.added ?? 0);
+      $("reusedCount").textContent = String(info.result?.reused ?? info.reused ?? 0);
+      $("failedCount").textContent = String(info.result?.failed ?? info.failed ?? 0);
+      const percent = Math.round((info.done || 0) / Math.max(1, info.total) * 100);
+      $("progressFill").style.width = percent + "%";
+      $("progressTrack").setAttribute("aria-valuenow", String(percent));
+      $("progressCaption").textContent = (info.done || 0) + " / " + info.total + " · " +
+        ({ running: "正在导入", completed: "已完成", canceled: "已取消", error: "导入异常" }[info.state] || "");
+      if (info.state !== "running") {
+        stopPolling();
+        setHostBusy(false);
+        setBusy(false);
+        hidden("cancelButton", true);
+        hidden("againButton", false);
+        await loadPool();
+        if (activeTab === "stats") await loadStats();
+        if (info.state === "completed") {
+          const added = info.result?.added ?? info.added ?? 0;
+          const failed = info.result?.failed ?? info.failed ?? 0;
+          const skipped = info.result?.invalid ?? 0;
+          const providerCount = info.providerCount ?? added;
+          if (info.providerConnected === true)
+            notice(`导入完成：本次新增/更新 ${added} 个账号（失败 ${failed}${skipped ? `，已跳过错误行 ${skipped}` : ""}），当前已有 ${providerCount} 个账号独立入驻 Magpie Providers`);
+          else if (info.providerConnected === false)
+            notice(info.message || "账号已入池，但连接 Magpie 号池失败；请检查插件状态", true);
+          else
+            notice("批量处理完成，可在「我的账号池」与「额度统计」查看账号与详细状态；没有可用账号时不会连接供应商");
+        } else notice(info.message || "批量导入已停止，未完成的账号可稍后重试", true);
+      }
+    } finally {
+      statusInFlight = false;
     }
   }
   function stopPolling() {
@@ -308,11 +419,13 @@
         skipInvalid,
         proxy: $("proxyInput").value.trim(),
       });
+      setHostBusy(true);
       $("progressBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
       stopPolling();
       await status();
       notice("已开始 DSH 风格后台 HTTP 批量登录；成功账号将逐个独立同步到 Magpie Providers 供多账号使用");
     } catch (err) {
+      setHostBusy(false);
       setBusy(false);
       hidden("progressBox", true);
       notice(err.message, true);
@@ -321,6 +434,7 @@
   async function cancel() {
     try {
       await api("cancel", {});
+      setHostBusy(false);
       $("cancelButton").disabled = true;
       $("cancelButton").textContent = "正在停止…";
       notice("已请求停止；当前账号的授权操作正在取消");
@@ -1090,9 +1204,16 @@
 
     // --- web OAuth sign-in -------------------------------------------------
     let oauthPollTimer = null;
+    let oauthPollInFlight = false;
+    let oauthActive = false;
+    let oauthOpenPending = false;
     let lastDoneOAuthId = "";
     function stopOAuthPoll() {
       if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
+    }
+    function startOAuthPoll() {
+      if (!oauthActive || !pageVisible || oauthPollTimer) return;
+      oauthPollTimer = setInterval(() => { void pollOAuthStatus(); }, 1200);
     }
     function showOAuthResult(kind, text, showPoolBtn = false) {
       const box = $("oauthResult");
@@ -1104,6 +1225,7 @@
     }
     function renderOAuthState(st) {
       if (!st || st.state === "idle" || st.state === "canceled") {
+        oauthActive = false;
         stopOAuthPoll();
         hidden("oauthBox", true);
         hidden("oauthResult", true);
@@ -1115,6 +1237,7 @@
       if (st.url && $("oauthUrlInput")) $("oauthUrlInput").value = st.url;
       const statusEl = $("oauthStatus");
       if (st.state === "waiting") {
+        oauthActive = true;
         hidden("oauthWaitingArea", false);
         hidden("oauthResult", true);
         if ($("oauthStart")) { $("oauthStart").disabled = false; $("oauthStart").textContent = "重新生成链接"; }
@@ -1124,10 +1247,12 @@
             : "提示：1455 端口被占用或保留。请打开或复制上方链接在浏览器登录后，将跳转后的完整地址粘贴到下方提交。";
         }
       } else if (st.state === "exchanging") {
+        oauthActive = true;
         hidden("oauthWaitingArea", false);
         hidden("oauthResult", true);
         if (statusEl) statusEl.textContent = "已收到授权回调，正在换取令牌、检测剩余生图额度并入池…";
       } else if (st.state === "done") {
+        oauthActive = false;
         stopOAuthPoll();
         hidden("oauthWaitingArea", true);
         if ($("oauthStart")) { $("oauthStart").disabled = false; $("oauthStart").textContent = "继续授权下一个号"; }
@@ -1144,6 +1269,7 @@
           void loadPool();
         }
       } else if (st.state === "failed") {
+        oauthActive = false;
         stopOAuthPoll();
         hidden("oauthWaitingArea", false);
         if ($("oauthStart")) { $("oauthStart").disabled = false; $("oauthStart").textContent = "重新生成链接"; }
@@ -1154,10 +1280,12 @@
       }
     }
     async function pollOAuthStatus() {
+      if (oauthPollInFlight) return;
+      oauthPollInFlight = true;
       try {
         const st = await api("oauth/status");
         renderOAuthState(st);
-      } catch {}
+      } catch {} finally { oauthPollInFlight = false; }
     }
     async function startWebOAuth() {
       const btn = $("oauthStart");
@@ -1168,7 +1296,7 @@
         const st = await api("oauth/start", { proxy });
         renderOAuthState(st);
         stopOAuthPoll();
-        oauthPollTimer = setInterval(() => { void pollOAuthStatus(); }, 1200);
+        if (oauthActive) startOAuthPoll();
         notice("已生成网页授权链接：可点击「打开网页授权」或「复制链接」到浏览器登录");
       } catch (err) {
         if (btn) { btn.disabled = false; btn.textContent = "生成授权链接"; }
@@ -1185,28 +1313,67 @@
       $("oauthCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
       void startWebOAuth();
     });
-    $("oauthOpen")?.addEventListener("click", async () => {
-      try {
-        await api("oauth/open", {});
-        notice("已在系统浏览器中打开授权页面");
-      } catch (err) {
-        const url = $("oauthUrlInput")?.value || "";
-        if (url) window.open(url, "_blank", "noopener,noreferrer");
-        notice("请在新打开的页面授权，或点「复制链接」手动打开：" + err.message, true);
+    $("oauthOpen")?.addEventListener("click", () => {
+      const url = $("oauthUrlInput")?.value || "";
+      if (!isAllowedOAuthUrl(url)) {
+        notice("仅允许打开官方 OpenAI 授权页面", true);
+        return;
       }
+      // One request at a time: a click while one is still pending must not
+      // post another url.open, or the host could open the page twice.
+      if (oauthOpenPending) return;
+      oauthOpenPending = true;
+      // Post synchronously inside the click so the host sees the user
+      // activation; nothing is awaited before the post. Only fall back
+      // when the host is missing or answers that it has no such method —
+      // a timeout is never treated as "not executed".
+      const hostRequest = requestHost("url.open", { url });
+      void (async () => {
+        try {
+          const result = await hostRequest;
+          if (result.status === "ok") {
+            notice("已在系统浏览器中打开授权页面");
+            return;
+          }
+          if (result.status === "error") {
+            notice("无法打开授权页面：" + (result.error || "Magpie 拒绝打开"), true);
+            return;
+          }
+          if (result.status === "timeout") {
+            // The host may have opened the page but lost or delayed the
+            // receipt; an automatic fallback could open it twice. The
+            // result is unknown: say so, and let the reader retry with
+            // another click of the same button.
+            notice("宿主响应超时，无法确认授权页面是否已在浏览器打开；若未打开，请再次点击「打开网页授权」重试", true);
+            return;
+          }
+          // unsupported: no host frame, or the host has no such method.
+          try {
+            await api("oauth/open", {});
+            notice("已在系统浏览器中打开授权页面");
+          } catch (err) {
+            notice("无法打开授权页面：" + err.message + "；可点「复制链接」手动打开", true);
+          }
+        } finally {
+          oauthOpenPending = false;
+        }
+      })();
     });
-    $("oauthCopy")?.addEventListener("click", async () => {
+    $("oauthCopy")?.addEventListener("click", () => {
       const url = $("oauthUrlInput")?.value || "";
       if (!url) return;
-      try {
-        await navigator.clipboard.writeText(url);
-        notice("授权链接已复制到剪贴板，可粘贴到任意浏览器或无痕窗口完成登录");
-      } catch {
-        $("oauthUrlInput").focus();
-        $("oauthUrlInput").select();
-        document.execCommand?.("copy");
-        notice("已选中授权链接，请按 Ctrl+C 复制到浏览器打开");
-      }
+      void (async () => {
+        const result = await copyTextViaHost(url);
+        if (result.status === "ok") {
+          notice("授权链接已复制到剪贴板，可粘贴到任意浏览器或无痕窗口完成登录");
+        } else if (result.status === "timeout") {
+          notice("复制授权链接超时，请重试或手动复制授权链接", true);
+        } else if (result.status === "unsupported") {
+          notice("当前 Magpie 版本不支持宿主剪贴板接口，请手动复制授权链接", true);
+        } else {
+          notice("复制授权链接失败：" + (result.error || "未知错误"), true);
+        }
+      })();
     });
     $("oauthSubmitCallback")?.addEventListener("click", async () => {
       const raw = ($("oauthCallbackInput")?.value || "").trim();
@@ -1234,29 +1401,59 @@
       renderOAuthState({ state: "canceled" });
       notice("已取消网页授权");
     });
-    $("copyLogs")?.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText($("logView").innerText);
-        notice("日志已复制到剪贴板。");
-      } catch {
-        notice("复制失败；请手动选中日志文本。", true);
+    $("copyLogs")?.addEventListener("click", () => {
+      const text = $("logView").innerText || "";
+      if (!text) {
+        notice("暂无可复制的日志。", true);
+        return;
       }
+      if (text.length > HOST_COPY_TEXT_MAX) {
+        notice("日志内容超过 65536 字符，无法复制；请减少日志条数后重试。", true);
+        return;
+      }
+      void (async () => {
+        const result = await copyTextViaHost(text);
+        if (result.status === "ok") {
+          notice("日志已复制到剪贴板。");
+        } else if (result.status === "timeout") {
+          notice("复制日志超时，请重试或手动选中日志文本。", true);
+        } else if (result.status === "unsupported") {
+          notice("当前 Magpie 版本不支持宿主剪贴板接口，请手动选中日志文本。", true);
+        } else {
+          notice("复制日志失败：" + (result.error || "未知错误"), true);
+        }
+      })();
     });
-    function refreshOnReturn() {
+    let lastVisibilityResumeAt = 0;
+    function refreshOnReturn(fromFocus = false) {
+      if (!pageVisible) return;
+      if (fromFocus && Date.now() - lastVisibilityResumeAt < 500) return;
       loadPendingDraft();
-      if (oauthPollTimer) void pollOAuthStatus();
+      if (importRunning) void status();
+      if (oauthActive) { void pollOAuthStatus(); startOAuthPoll(); }
       if (!busy && !poolBusy && Date.now() - lastPoolRefreshAt > 2500) {
         void loadPool();
       }
     }
-    window.addEventListener("focus", refreshOnReturn);
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) refreshOnReturn();
-    });
+    function updatePageVisibility() {
+      const next = hostVisible && !document.hidden;
+      if (next === pageVisible) return;
+      pageVisible = next;
+      if (!pageVisible) {
+        stopPolling();
+        stopOAuthPoll();
+        return;
+      }
+      lastVisibilityResumeAt = Date.now();
+      refreshOnReturn();
+    }
+    window.addEventListener("focus", () => refreshOnReturn(true));
+    document.addEventListener("visibilitychange", updatePageVisibility);
     window.addEventListener("message", (ev) => {
       if (ev.data?.magpie !== 1) return;
-      if (ev.data?.event === "visibility" && ev.data?.data?.visible === true) {
-        refreshOnReturn();
+      if (ev.data?.event === "visibility") {
+        hostVisible = ev.data?.data?.visible !== false;
+        updatePageVisibility();
         return;
       }
       if (ev.data?.event === "action") {

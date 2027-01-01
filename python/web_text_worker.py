@@ -36,7 +36,18 @@ from image_worker import (
 
 MAX_STDIN_BYTES = 16 * 1024 * 1024
 DEFAULT_WEB_TEXT_MODEL = "gpt-5.6-luna"
-VALID_THINKING_EFFORTS = {"low", "medium", "high", "xhigh"}
+# The Web endpoint has its own effort names; the API names get a 422
+# "Invalid conversation body".
+WEB_THINKING_EFFORTS = {
+    "low": "min",
+    "medium": "standard",
+    "high": "extended",
+    "xhigh": "max",
+    "min": "min",
+    "standard": "standard",
+    "extended": "extended",
+    "max": "max",
+}
 ALLOWED_ROLES = {"system", "developer", "user", "assistant"}
 
 
@@ -48,14 +59,7 @@ def normalize_web_text_model(model: Any) -> str:
 
 
 def normalize_thinking_effort(effort: Any) -> str:
-    val = str(effort or "").strip().lower()
-    if val in ("", "none", "minimal"):
-        return ""
-    if val == "max":
-        return "xhigh"
-    if val in VALID_THINKING_EFFORTS:
-        return val
-    return ""
+    return WEB_THINKING_EFFORTS.get(str(effort or "").strip().lower(), "")
 
 
 def normalize_web_messages(
@@ -170,43 +174,62 @@ def _infer_sse_error_status(code: str, message: str) -> int:
 
 
 @dataclass
+class _TrackedMessage:
+    msg_id: str = ""
+    role: str = ""
+    channel: str = ""
+    recipient: str = ""
+    content_type: str = "text"
+    hidden: bool = False
+    is_input_echo: bool = False
+    is_fragment: bool = False
+    is_merged: bool = False
+    merged_message_id: str = ""
+    source_message_ids: frozenset[str] = frozenset()
+    raw: str = ""
+    last_patch_path: str = "/message/content/parts/0"
+
+
+@dataclass
 class WebTextStreamTracker:
     """Stateful parser tracking ChatGPT Web v1 SSE patches into clean assistant text deltas."""
 
     assistant_history_messages: tuple[str, ...] = ()
     input_message_ids: frozenset[str] = field(default_factory=frozenset)
     conversation_id: str = ""
-    active_role: str = "assistant"
-    active_channel: str = ""
-    active_recipient: str = ""
-    active_content_type: str = "text"
-    active_hidden: bool = False
-    active_is_input_echo: bool = False
+    messages: dict[str, _TrackedMessage] = field(default_factory=dict)
+    message_index: dict[int, str] = field(default_factory=dict)
     current_msg_id: str = ""
-    completed_segments: list[str] = field(default_factory=list)
-    current_msg_raw: str = ""
-    last_patch_path: str = "/message/content/parts/0"
     emitted_text: str = ""
     blocked: bool = False
     model_slug: str = ""
 
-    def _is_active_visible(self) -> bool:
-        if self.active_is_input_echo:
+    def _is_visible(self, state: _TrackedMessage) -> bool:
+        if state.is_input_echo:
             return False
-        if self.active_role != "assistant":
+        if state.role != "assistant":
             return False
-        if self.active_hidden:
+        if state.hidden:
             return False
-        if self.active_recipient and self.active_recipient != "all":
+        if state.recipient and state.recipient != "all":
             return False
-        if self.active_channel and self.active_channel != "final":
+        if state.channel and state.channel != "final":
             return False
-        if self.active_content_type in {"thoughts", "reasoning_recap", "code"}:
+        if state.content_type in {"thoughts", "reasoning_recap", "code"}:
             return False
+        # Recovery streams carry the same answer twice: as fragment messages and as the merged
+        # message they were folded into. Only the merged copy is shown while it exists.
+        if not state.is_merged:
+            for other in self.messages.values():
+                if other.is_merged and (
+                    state.msg_id in other.source_message_ids
+                    or (state.merged_message_id and state.merged_message_id == other.msg_id)
+                ):
+                    return False
         return True
 
     def _combined_sanitized(self) -> str:
-        raw = "\n\n".join(s for s in [*self.completed_segments, self.current_msg_raw] if s)
+        raw = "\n\n".join(state.raw for state in self.messages.values() if state.raw and self._is_visible(state))
         return _sanitize_output_text(raw)
 
     def _next_delta(self, *, hold_partial_prefix: bool) -> str:
@@ -225,7 +248,14 @@ class WebTextStreamTracker:
             return delta
         return ""
 
-    def _handle_message(self, msg: dict[str, Any]) -> None:
+    def _target(self, index: Any = None) -> Optional[_TrackedMessage]:
+        if isinstance(index, int) and not isinstance(index, bool):
+            msg_id = self.message_index.get(index)
+            if msg_id is not None and msg_id in self.messages:
+                return self.messages[msg_id]
+        return self.messages.get(self.current_msg_id)
+
+    def _handle_message(self, msg: dict[str, Any], *, index: Any = None) -> None:
         msg_id = str(msg.get("id") or "")
         role = str(((msg.get("author") or {}).get("role")) or "").strip().lower()
         content = msg.get("content")
@@ -238,42 +268,43 @@ class WebTextStreamTracker:
         if not isinstance(metadata, dict):
             metadata = {}
 
-        if msg_id and msg_id in self.input_message_ids:
-            self.active_is_input_echo = True
-            self.active_role = role
-            self.last_patch_path = ""
-            return
+        if isinstance(index, int) and not isinstance(index, bool) and msg_id:
+            self.message_index[index] = msg_id
 
-        previous_visible = self._is_active_visible()
-        if msg_id and msg_id != self.current_msg_id:
-            if previous_visible and self.current_msg_raw:
-                self.completed_segments.append(self.current_msg_raw)
+        state = self.messages.get(msg_id)
+        if state is None:
+            state = _TrackedMessage(msg_id=msg_id)
+            self.messages[msg_id] = state
+        is_input_echo = bool(msg_id and msg_id in self.input_message_ids)
+        if msg_id and not is_input_echo:
             self.current_msg_id = msg_id
-            self.current_msg_raw = ""
 
-        self.active_is_input_echo = False
-        self.active_role = role
-        self.active_channel = str(msg.get("channel") or "").strip().lower()
-        self.active_recipient = str(msg.get("recipient") or "").strip().lower()
-        self.active_content_type = content_type
-        self.active_hidden = metadata.get("is_visually_hidden_from_conversation") is True
+        state.role = role
+        state.channel = str(msg.get("channel") or "").strip().lower()
+        state.recipient = str(msg.get("recipient") or "").strip().lower()
+        state.content_type = content_type
+        state.hidden = metadata.get("is_visually_hidden_from_conversation") is True
+        state.is_input_echo = is_input_echo
+        state.is_fragment = metadata.get("is_message_fragment") is True
+        state.is_merged = metadata.get("is_merged_message") is True
+        state.merged_message_id = str(metadata.get("merged_message_id") or "")
+        raw_sources = metadata.get("source_message_ids")
+        if isinstance(raw_sources, list):
+            state.source_message_ids = frozenset(str(s) for s in raw_sources if s)
 
         slug = str(metadata.get("model_slug") or "").strip()
-        if slug and self.active_role == "assistant":
+        if slug and role == "assistant":
             self.model_slug = slug
 
-        if (
-            self.active_role == "assistant"
-            and self.active_content_type not in {"thoughts", "reasoning_recap", "code"}
-        ):
-            self.last_patch_path = "/message/content/parts/0"
+        if role == "assistant" and content_type not in {"thoughts", "reasoning_recap", "code"}:
+            state.last_patch_path = "/message/content/parts/0"
             msg_text = _assistant_message_text(msg)
-            if msg_text and self._is_active_visible():
-                self.current_msg_raw = msg_text
+            if msg_text:
+                state.raw = msg_text
         else:
-            self.last_patch_path = ""
+            state.last_patch_path = ""
 
-    def _apply_visibility_op(self, op: dict[str, Any]) -> None:
+    def _apply_visibility_op(self, op: dict[str, Any], state: _TrackedMessage) -> None:
         op_p = op.get("p")
         op_o = op.get("o")
         op_v = op.get("v")
@@ -282,34 +313,48 @@ class WebTextStreamTracker:
 
         if op_p == "/message/metadata/is_visually_hidden_from_conversation":
             if op_o == "remove":
-                self.active_hidden = False
+                state.hidden = False
             elif op_o in ("add", "replace"):
-                self.active_hidden = op_v is True
+                state.hidden = op_v is True
         elif op_p == "/message/channel":
             if op_o == "remove":
-                self.active_channel = ""
+                state.channel = ""
             elif isinstance(op_v, str):
-                self.active_channel = op_v.strip().lower()
+                state.channel = op_v.strip().lower()
         elif op_p == "/message/recipient":
             if op_o == "remove":
-                self.active_recipient = ""
+                state.recipient = ""
             elif isinstance(op_v, str):
-                self.active_recipient = op_v.strip().lower()
+                state.recipient = op_v.strip().lower()
         elif op_p == "/message/metadata" and isinstance(op_v, dict):
             if "is_visually_hidden_from_conversation" in op_v:
-                self.active_hidden = op_v["is_visually_hidden_from_conversation"] is True
+                state.hidden = op_v["is_visually_hidden_from_conversation"] is True
             slug = str(op_v.get("model_slug") or "").strip()
-            if slug and self.active_role == "assistant":
+            if slug and state.role == "assistant":
                 self.model_slug = slug
 
-    def _handle_patch_op(self, op: dict[str, Any], *, apply_visibility: bool = True) -> None:
+    def _handle_patch_op(
+        self,
+        op: dict[str, Any],
+        *,
+        apply_visibility: bool = True,
+        state: Optional[_TrackedMessage] = None,
+        index: Any = None,
+    ) -> None:
         op_p = op.get("p")
         op_o = op.get("o")
         op_v = op.get("v")
 
         if op_p == "" and op_o == "add" and isinstance(op_v, dict) and isinstance(op_v.get("message"), dict):
-            self._handle_message(op_v["message"])
+            self._handle_message(op_v["message"], index=index)
             return
+
+        if state is None:
+            # Top-level patch events ({p, o, v}) carry no channel index; they apply to the
+            # message being streamed.
+            state = self._target(index)
+            if state is None:
+                return
 
         if apply_visibility and isinstance(op_p, str) and op_p in (
             "/message/metadata/is_visually_hidden_from_conversation",
@@ -317,24 +362,31 @@ class WebTextStreamTracker:
             "/message/recipient",
             "/message/metadata",
         ):
-            self._apply_visibility_op(op)
+            self._apply_visibility_op(op, state)
             return
 
         if isinstance(op_p, str) and op_p:
             if op_p == "/message/content/parts/0":
-                self.last_patch_path = "/message/content/parts/0"
-                if self._is_active_visible() and isinstance(op_v, (str, int, float)):
-                    self.current_msg_raw = _apply_patch_op(op, self.current_msg_raw)
+                state.last_patch_path = "/message/content/parts/0"
+                if self._is_visible(state) and isinstance(op_v, (str, int, float)):
+                    state.raw = _apply_patch_op(op, state.raw)
                 return
             if _is_hidden_text_path(op_p):
-                self.last_patch_path = op_p
+                state.last_patch_path = op_p
             return
 
         if op_p in (None, "") and op_o in ("append", "replace") and isinstance(op_v, str):
-            if self._is_active_visible() and self.last_patch_path == "/message/content/parts/0":
-                self.current_msg_raw = _apply_patch_op(op, self.current_msg_raw)
+            if self._is_visible(state) and state.last_patch_path == "/message/content/parts/0":
+                state.raw = _apply_patch_op(op, state.raw)
 
-    def _handle_patch_list(self, items: list[Any]) -> None:
+    @staticmethod
+    def _item_index(item: dict[str, Any], index: Any) -> Any:
+        own = item.get("c")
+        if isinstance(own, int) and not isinstance(own, bool):
+            return own
+        return index
+
+    def _handle_patch_list(self, items: list[Any], *, index: Any = None) -> None:
         dict_items = [item for item in items if isinstance(item, dict)]
         has_new_message = any(
             item.get("p") == "" and item.get("o") == "add" and isinstance(item.get("v"), dict) and "message" in item["v"]
@@ -343,12 +395,16 @@ class WebTextStreamTracker:
         if not has_new_message:
             # ChatGPT Web often sends parts/0 append BEFORE removing is_visually_hidden_from_conversation in the same patch list.
             for item in dict_items:
-                self._apply_visibility_op(item)
+                state = self._target(self._item_index(item, index))
+                if state is not None:
+                    self._apply_visibility_op(item, state)
             for item in dict_items:
-                self._handle_patch_op(item, apply_visibility=False)
+                state = self._target(self._item_index(item, index))
+                if state is not None:
+                    self._handle_patch_op(item, apply_visibility=False, state=state)
             return
         for item in dict_items:
-            self._handle_patch_op(item, apply_visibility=True)
+            self._handle_patch_op(item, apply_visibility=True, index=self._item_index(item, index))
 
     def feed_payload(self, payload: str) -> str:
         if not payload or payload == "[DONE]":
@@ -388,19 +444,21 @@ class WebTextStreamTracker:
                 conversation_id=self.conversation_id,
             )
 
+        index = event.get("c")
         if isinstance(event.get("message"), dict):
-            self._handle_message(event["message"])
+            self._handle_message(event["message"], index=index)
         elif isinstance(val, dict) and isinstance(val.get("message"), dict):
-            self._handle_message(val["message"])
+            self._handle_message(val["message"], index=index)
         elif event.get("o") == "patch" and isinstance(val, list):
-            self._handle_patch_list(val)
+            self._handle_patch_list(val, index=index)
         elif isinstance(event.get("p"), str):
-            self._handle_patch_op(event)
+            self._handle_patch_op(event, index=index)
         elif isinstance(val, list):
-            self._handle_patch_list(val)
+            self._handle_patch_list(val, index=index)
         elif isinstance(val, str) and "p" not in event and "o" not in event:
-            if self._is_active_visible() and self.last_patch_path == "/message/content/parts/0":
-                self.current_msg_raw += val
+            state = self._target(index)
+            if state is not None and self._is_visible(state) and state.last_patch_path == "/message/content/parts/0":
+                state.raw += val
 
         return self._next_delta(hold_partial_prefix=True)
 
@@ -454,11 +512,11 @@ class OpenAIWebTextClient(OpenAIWebImageClient):
                 json=payload,
                 timeout=60,
             )
+            # The rejection does not name the field ("Invalid conversation body").
             if (
                 attempt == 0
                 and current_effort
                 and response.status_code in (400, 422)
-                and "thinking_effort" in str(getattr(response, "text", "") or "").lower()
             ):
                 current_effort = ""
                 continue
@@ -545,11 +603,11 @@ class OpenAIWebTextClient(OpenAIWebImageClient):
                 timeout=stream_timeout,
                 stream=True,
             )
+            # The rejection does not name the field ("Invalid conversation body").
             if (
                 attempt == 0
                 and effort
                 and candidate.status_code in (400, 422)
-                and "thinking_effort" in str(getattr(candidate, "text", "") or "").lower()
             ):
                 candidate.close()
                 effort = ""

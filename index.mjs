@@ -4,7 +4,7 @@
  * Primary import & management live in the left-sidebar page (GPT号池).
  */
 import { CODEX_BASE, discoverPoolModels, poolFetch } from "./lib/codex-pool.mjs";
-import { GUI_PORT, startGuiServer } from "./lib/gui-service.mjs";
+import { GUI_PORT, GUI_STANDBY_MS, startGuiServer } from "./lib/gui-service.mjs";
 import { createPoolConnector, POOL_MARKER, POOL_PROVIDER } from "./lib/pool-connection.mjs";
 import { nativeImportMethod, webOAuthMethod } from "./lib/provider-native-signin.mjs";
 
@@ -44,7 +44,7 @@ export const GPTFreeGuiPlugin = async (ctx, options) => {
   // startGuiServer waits for the port, so the plugin load does not: the
   // pool's provider side needs no GUI service and its models hook must
   // register at once ("GPT号池 has no endpoint configured" otherwise).
-  startGuiServer({ port, onPoolChange: () => connection.sync() }).catch(async (error) => {
+  startGuiServer({ port, retryFor: GUI_STANDBY_MS, onPoolChange: () => connection.sync() }).catch(async (error) => {
     const message = "GPT号池 GUI service could not start (" +
       String(error?.message || error) + "); the pool provider stays available, " +
       "the sidebar page is unavailable until the plugin host restarts";
@@ -57,15 +57,14 @@ export const GPTFreeGuiPlugin = async (ctx, options) => {
     }
   });
   // Restore Magpie's per-account local-pool slots automatically after
-  // restarting. A corrupt vault must not make the GUI inaccessible.
-  try {
-    await connection.sync();
-  } catch {
-    await ctx.client.app.log({
-      body: { service: "gptfree", level: "warn",
-        message: "Could not restore local account-pool state; inspect GUI pool storage" },
-    }).catch(() => {});
-  }
+  // restarting. Each account is a round trip to the host, which allows a plugin
+  // 20 s to load and then serves none of its models, so a busy machine must not
+  // make the load wait for it. A corrupt vault must not make the GUI
+  // inaccessible either.
+  connection.sync().catch(() => ctx?.client?.app?.log?.({
+    body: { service: "gptfree", level: "warn",
+      message: "Could not restore local account-pool state; inspect GUI pool storage" },
+  })).catch(() => {});
   return {};
 };
 

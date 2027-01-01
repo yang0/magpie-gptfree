@@ -343,7 +343,42 @@ test("a GUI port held by the previous host neither blocks the plugin load nor lo
     if (before === undefined) delete process.env.MAGPIE_GPTFREE_HOME;
     else process.env.MAGPIE_GPTFREE_HOME = before;
     await busy.close();
-    await rm(home, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); // the restore may still be writing
+  }
+});
+
+test("the plugin load does not wait for the host to store the account slots", async () => {
+  const before = process.env.MAGPIE_GPTFREE_HOME;
+  const home = await mkdtemp(join(tmpdir(), "magpie-gptfree-load-"));
+  process.env.MAGPIE_GPTFREE_HOME = home;
+  const free = createGuiService({ port: 0 });
+  const { port } = await free.listen();
+  await free.close();
+  const logs = [];
+  let answer;
+  const stuck = new Promise((_resolve, reject) => { answer = reject; });
+  stuck.catch(() => {});
+  // A busy host answers auth calls late; it gives a plugin 20 s to load.
+  const client = {
+    auth: { set: () => stuck, remove: () => stuck },
+    app: { log: async ({ body }) => { logs.push(body.message); } },
+  };
+  let timer;
+  try {
+    const loaded = await Promise.race([
+      GPTFreeGuiPlugin({ client }, { port }),
+      new Promise((resolve) => { timer = setTimeout(() => resolve("still loading"), 1500); }),
+    ]);
+    assert.deepEqual(loaded, {});
+    answer(new Error("host gone"));
+    for (let i = 0; i < 40 && !logs.length; i++) await new Promise((r) => setTimeout(r, 25));
+    assert(logs.some((m) => /Could not restore local account-pool state/.test(m)), "a failed restore is still reported");
+  } finally {
+    clearTimeout(timer);
+    if (before === undefined) delete process.env.MAGPIE_GPTFREE_HOME;
+    else process.env.MAGPIE_GPTFREE_HOME = before;
+    await (await startGuiServer({ port })).close();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); // the restore may still be writing
   }
 });
 
@@ -369,4 +404,49 @@ test("concurrent GUI starts share one service", async () => {
   assert.equal(a, b);
   assert.equal(a.listening, true);
   await a.close();
+});
+
+test("the sidebar page comes up once a slow previous host lets go of the port", async (t) => {
+  const before = process.env.MAGPIE_GPTFREE_HOME;
+  const home = await mkdtemp(join(tmpdir(), "magpie-gptfree-slow-"));
+  process.env.MAGPIE_GPTFREE_HOME = home;
+  const busy = createGuiService({ port: 0 });
+  const { port } = await busy.listen();
+  const logs = [];
+  const client = { app: { log: async ({ body }) => { logs.push(body.message); } } };
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const pass = async (seconds) => {
+    for (let i = 0; i < seconds; i++) {
+      t.mock.timers.tick(1000);
+      for (let k = 0; k < 5; k++) await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  try {
+    await GPTFreeGuiPlugin({ client }, { port });
+    await pass(90);
+    await busy.close();
+    await pass(5);
+    t.mock.timers.reset();
+    assert(!logs.some((m) => /GUI service could not start/.test(m)), logs.join("\n"));
+    assert.equal((await fetch(`http://127.0.0.1:${port}/ui`)).status, 200);
+  } finally {
+    t.mock.timers.reset();
+    if (before === undefined) delete process.env.MAGPIE_GPTFREE_HOME;
+    else process.env.MAGPIE_GPTFREE_HOME = before;
+    await busy.close().catch(() => {});
+    await (await startGuiServer({ port })).close();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); // the restore may still be writing
+  }
+});
+
+test("a caller that joins a long wait for the port keeps its own limit", async () => {
+  const busy = createGuiService({ port: 0 });
+  const { port } = await busy.listen();
+  const waiting = startGuiServer({ port, retryFor: 60_000, retryEvery: 25 });
+  try {
+    await assert.rejects(startGuiServer({ port, retryFor: 200 }), /port already in use/);
+  } finally {
+    await busy.close();
+    await (await waiting).close();
+  }
 });

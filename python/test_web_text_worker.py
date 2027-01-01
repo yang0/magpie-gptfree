@@ -84,8 +84,10 @@ class WebTextWorkerTests(unittest.TestCase):
     def test_normalization_and_messages_mapping(self) -> None:
         self.assertEqual(web_text_worker.normalize_web_text_model("gptfree-pool/gpt-6-luna"), "gpt-6-luna")
         self.assertEqual(web_text_worker.normalize_thinking_effort("minimal"), "")
-        self.assertEqual(web_text_worker.normalize_thinking_effort("MAX"), "xhigh")
-        self.assertEqual(web_text_worker.normalize_thinking_effort("high"), "high")
+        self.assertEqual(web_text_worker.normalize_thinking_effort("none"), "")
+        # Names the Web endpoint accepts; the API names get a 422 there.
+        for api, web in {"low": "min", "medium": "standard", "high": "extended", "xhigh": "max", "MAX": "max", "extended": "extended"}.items():
+            self.assertEqual(web_text_worker.normalize_thinking_effort(api), web)
 
         web_msgs, history, last_user, input_ids = web_text_worker.normalize_web_messages([
             {"role": "developer", "content": "Be brief."},
@@ -197,6 +199,96 @@ class WebTextWorkerTests(unittest.TestCase):
             "alpha-2",
         )
 
+    def test_tracker_dedupes_merged_fragment_streams(self) -> None:
+        """ChatGPT Web recovery streams the same answer on a fragment channel and a merged channel."""
+        tracker = web_text_worker.WebTextStreamTracker(input_message_ids=frozenset({"u1"}))
+        events = [
+            {"p": "", "o": "add", "v": {"message": {"id": "u1", "author": {"role": "user"}, "content": {"content_type": "text", "parts": ["go"]}}}},
+            {
+                "p": "",
+                "o": "add",
+                "v": {"message": {
+                    "id": "frag",
+                    "author": {"role": "assistant"},
+                    "channel": "final",
+                    "recipient": "all",
+                    "metadata": {
+                        "is_message_fragment": True,
+                        "merged_message_id": "merged",
+                    },
+                    "content": {"content_type": "text", "parts": ["<"]},
+                }},
+                "c": 11,
+            },
+            {
+                "v": {"message": {
+                    "id": "merged",
+                    "author": {"role": "assistant"},
+                    "channel": "final",
+                    "recipient": "all",
+                    "metadata": {
+                        "is_merged_message": True,
+                        "source_message_ids": ["frag"],
+                        "streaming_parent_id": "frag",
+                    },
+                    "content": {"content_type": "text", "parts": ["<"]},
+                }},
+                "c": 12,
+            },
+            {"o": "patch", "v": [{"p": "/message/content/parts/0", "o": "append", "v": "tool_call>{\"name\":\"Bash\","}], "c": 11},
+            {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "tool_call>{\"name\":\"Bash\","}], "c": 12},
+            {"p": "/message/content/parts/0", "o": "append", "v": "\"arguments\":{}}", "c": 11},
+            {"p": "", "o": "patch", "v": [{"p": "/message/content/parts/0", "o": "append", "v": "\"arguments\":{}}</tool_call>"}], "c": 12},
+            "[DONE]",
+        ]
+
+        deltas = []
+        for ev in events:
+            payload = ev if isinstance(ev, str) else json.dumps(ev)
+            d = tracker.feed_payload(payload)
+            if d:
+                deltas.append(d)
+        tail = tracker.finalize_delta()
+        if tail:
+            deltas.append(tail)
+
+        self.assertEqual("".join(deltas), '<tool_call>{"name":"Bash","arguments":{}}</tool_call>')
+
+    def test_tracker_routes_top_level_patch_events_without_channel_index(self) -> None:
+        """Recovery streams send top-level {p,o,v} patches and bare {v: str} appends with no `c` index."""
+        tracker = web_text_worker.WebTextStreamTracker(input_message_ids=frozenset({"u1"}))
+        events = [
+            {"p": "", "o": "add", "v": {"message": {"id": "u1", "author": {"role": "user"}, "content": {"content_type": "text", "parts": ["go"]}}}, "c": 1},
+            {
+                "v": {"message": {
+                    "id": "final",
+                    "author": {"role": "assistant"},
+                    "channel": "final",
+                    "recipient": "all",
+                    "content": {"content_type": "text", "parts": ["<"]},
+                }},
+                "c": 13,
+            },
+            {"o": "patch", "v": [{"p": "/message/content/parts/0", "o": "append", "v": "tool_call>{\"name\":\"exec\",\"arguments"}]},
+            {"p": "/message/content/parts/0", "o": "append", "v": "\":{\"input\":\"const r = 1\"}} </tool_call>"},
+            "[DONE]",
+        ]
+
+        deltas = []
+        for ev in events:
+            payload = ev if isinstance(ev, str) else json.dumps(ev)
+            d = tracker.feed_payload(payload)
+            if d:
+                deltas.append(d)
+        tail = tracker.finalize_delta()
+        if tail:
+            deltas.append(tail)
+
+        self.assertEqual(
+            "".join(deltas),
+            '<tool_call>{"name":"exec","arguments":{"input":"const r = 1"}} </tool_call>',
+        )
+
     def test_end_to_end_stream_with_prepare_conduit_and_effort_fallback(self) -> None:
         conv_calls: list[dict] = []
 
@@ -216,8 +308,8 @@ class WebTextWorkerTests(unittest.TestCase):
                 conv_calls.append(req_json)
                 if "thinking_effort" in req_json:
                     return FakeResponse(
-                        status_code=400,
-                        json_data={"detail": "thinking_effort is not supported for this model"},
+                        status_code=422,
+                        json_data={"detail": "Invalid conversation body"},
                     )
                 self.assertEqual(kwargs["headers"].get("X-Conduit-Token"), "conduit-abc")
                 self.assertTrue(req_json.get("history_and_training_disabled"))
@@ -264,7 +356,7 @@ class WebTextWorkerTests(unittest.TestCase):
         self.assertEqual(deltas, ["Hello", " world"])
         self.assertEqual(res["text"], "Hello world")
         self.assertEqual(len(conv_calls), 2)
-        self.assertEqual(conv_calls[0].get("thinking_effort"), "high")
+        self.assertEqual(conv_calls[0].get("thinking_effort"), "extended")
         self.assertNotIn("thinking_effort", conv_calls[1])
 
     def test_error_mapping_401_and_429_and_sse_rate_limit(self) -> None:
